@@ -1,0 +1,456 @@
+// =============================================================
+// SIMPLICOST — Enterprise Cost Intelligence
+// Prisma Schema — Multi-Tenant SaaS
+// =============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================
+// ENUMS
+// =============================================================
+
+enum UserRole {
+  SUPER_ADMIN  // Platform-level admin (SimpliCost staff)
+  OWNER        // Org owner - full access
+  ADMIN        // Org admin - manage users + data
+  MEMBER       // Standard user - view + edit parts
+}
+
+enum OrgPlan {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+enum OrgStatus {
+  ACTIVE
+  SUSPENDED
+  CANCELLED
+}
+
+enum PartStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  EXPORT
+  INVITE
+  RESTORE_VERSION
+  SWITCH_ORG
+}
+
+// =============================================================
+// ORGANIZATIONS (Multi-tenant root)
+// =============================================================
+
+model Organization {
+  id          String    @id @default(cuid())
+  name        String
+  shortName   String    // 2-letter abbreviation e.g. "SC"
+  slug        String    @unique // URL-safe org identifier
+  plan        OrgPlan   @default(FREE)
+  status      OrgStatus @default(ACTIVE)
+  logoUrl     String?
+  
+  // Subscription metadata (Stripe-ready)
+  stripeCustomerId     String?   @unique
+  stripeSubscriptionId String?   @unique
+  planExpiresAt        DateTime?
+  
+  // Feature flags (JSON blob — easy to extend)
+  featureFlags Json @default("{}")
+  
+  // Settings
+  settings Json @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  members      OrganizationMember[]
+  parts        Part[]
+  materials    MaterialMaster[]
+  workCenters  WorkCenterMaster[]
+  invites      OrgInvite[]
+  auditLogs    AuditLog[]
+  lmePriceOverrides LmePriceOverride[]
+
+  @@index([slug])
+  @@index([plan])
+  @@index([status])
+}
+
+// =============================================================
+// USERS
+// =============================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  avatarUrl    String?
+  avatarInitials String  // e.g. "AS"
+
+  // Platform-level role (SUPER_ADMIN only here)
+  platformRole UserRole @default(MEMBER)
+
+  isEmailVerified Boolean @default(false)
+  emailVerifyToken String?
+  
+  resetPasswordToken   String?
+  resetPasswordExpiry  DateTime?
+
+  lastLoginAt DateTime?
+  isActive    Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  memberships    OrganizationMember[]
+  refreshTokens  RefreshToken[]
+  auditLogs      AuditLog[]
+  partEdits      Part[]          @relation("LastEditedBy")
+  savedVersions  PartVersion[]
+
+  @@index([email])
+  @@index([isActive])
+}
+
+// =============================================================
+// ORGANIZATION MEMBERS (join table with role)
+// =============================================================
+
+model OrganizationMember {
+  id     String   @id @default(cuid())
+  userId String
+  orgId  String
+  role   UserRole @default(MEMBER)
+
+  // Track who invited this member
+  invitedBy String?
+
+  joinedAt  DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+  @@index([userId])
+  @@index([role])
+}
+
+// =============================================================
+// ORG INVITES
+// =============================================================
+
+model OrgInvite {
+  id        String   @id @default(cuid())
+  orgId     String
+  email     String
+  role      UserRole @default(MEMBER)
+  token     String   @unique @default(cuid())
+  invitedBy String
+  
+  acceptedAt DateTime?
+  expiresAt  DateTime
+  
+  createdAt DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([email])
+  @@index([orgId])
+}
+
+// =============================================================
+// REFRESH TOKENS (JWT rotation)
+// =============================================================
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  isRevoked Boolean  @default(false)
+  userAgent String?
+  ipAddress String?
+  
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// =============================================================
+// MATERIAL MASTER (per org — customizable)
+// =============================================================
+
+model MaterialMaster {
+  id          String  @id @default(cuid())
+  orgId       String
+  code        String  // e.g. "RM-001"
+  name        String  // e.g. "Copper Sheet"
+  category    String  // Metal / Plastic / Rubber / Chemical / Hardware / Packaging
+  unit        String  // kg / pcs / L
+  stdCost     Decimal @db.Decimal(10, 4)
+  
+  // LME integration
+  lmeLinked   Boolean @default(false)
+  lmeMetal    String? // copper / brass / steel / aluminum
+  
+  isActive    Boolean @default(true)
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  bomItems     BomItem[]
+
+  @@unique([orgId, code])
+  @@index([orgId])
+  @@index([category])
+  @@index([lmeLinked])
+}
+
+// =============================================================
+// WORK CENTER MASTER (per org)
+// =============================================================
+
+model WorkCenterMaster {
+  id         String  @id @default(cuid())
+  orgId      String
+  code       String  // e.g. "WC-CUT-01"
+  name       String  // e.g. "CNC Cutting Machine 1"
+  operation  String  // Cutting / Machining / Assembly / Painting / Packaging
+  department String
+  rate       Decimal @db.Decimal(10, 2) // $/hr
+  
+  isActive   Boolean @default(true)
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization  Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  routingItems  RoutingItem[]
+
+  @@unique([orgId, code])
+  @@index([orgId])
+  @@index([operation])
+}
+
+// =============================================================
+// PARTS (org-scoped, versioned)
+// =============================================================
+
+model Part {
+  id     String @id @default(cuid())
+  orgId  String
+  
+  partNumber  String      // e.g. "PN-001"
+  name        String      // e.g. "Brass Valve 1/2\""
+  family      String      // Valves / Couplings / Elbows / etc.
+  partType    String      // Brass Fitting / Steel Component / etc.
+  status      PartStatus  @default(ACTIVE)
+  
+  // Collaboration tracking
+  lastEditedById String?
+  lastEditedAt   DateTime @default(now())
+  
+  // Cached cost (updated on save — avoids full recalc on list views)
+  cachedRmCost         Decimal? @db.Decimal(10, 4)
+  cachedProcessingCost Decimal? @db.Decimal(10, 4)
+  cachedTotalCost      Decimal? @db.Decimal(10, 4)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  lastEditedBy User?        @relation("LastEditedBy", fields: [lastEditedById], references: [id])
+  
+  bomItems     BomItem[]
+  routingItems RoutingItem[]
+  versions     PartVersion[]
+
+  @@unique([orgId, partNumber])
+  @@index([orgId])
+  @@index([status])
+  @@index([lastEditedAt])
+  @@index([family])
+}
+
+// =============================================================
+// BOM ITEMS
+// =============================================================
+
+model BomItem {
+  id         String  @id @default(cuid())
+  partId     String
+  materialId String
+  
+  quantity   Decimal @db.Decimal(10, 4)
+  
+  // Snapshot of cost at time of entry (for historical accuracy)
+  costAtEntry Decimal @db.Decimal(10, 4)
+  
+  sortOrder  Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  part     Part           @relation(fields: [partId], references: [id], onDelete: Cascade)
+  material MaterialMaster @relation(fields: [materialId], references: [id])
+
+  @@unique([partId, materialId])
+  @@index([partId])
+  @@index([materialId])
+}
+
+// =============================================================
+// ROUTING ITEMS (operations)
+// =============================================================
+
+model RoutingItem {
+  id           String  @id @default(cuid())
+  partId       String
+  workCenterId String
+  
+  opNumber     String  // e.g. "OP-010"
+  cycleTime    Decimal @db.Decimal(10, 4) // minutes
+  rateOverride Decimal? @db.Decimal(10, 2) // if null → use work center rate
+  isEnabled    Boolean @default(true)
+  sortOrder    Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  part       Part             @relation(fields: [partId], references: [id], onDelete: Cascade)
+  workCenter WorkCenterMaster @relation(fields: [workCenterId], references: [id])
+
+  @@index([partId])
+  @@index([workCenterId])
+}
+
+// =============================================================
+// PART VERSIONS (snapshots)
+// =============================================================
+
+model PartVersion {
+  id      String @id @default(cuid())
+  partId  String
+  orgId   String
+  savedBy String
+  
+  tag     String  // e.g. "v1.0", "v2.0"
+  note    String?
+  
+  // Full snapshot stored as JSON for easy restore
+  bomSnapshot     Json
+  routingSnapshot Json
+  
+  // Cost snapshot at save time
+  rmCost         Decimal @db.Decimal(10, 4)
+  processingCost Decimal @db.Decimal(10, 4)
+  totalCost      Decimal @db.Decimal(10, 4)
+  
+  createdAt DateTime @default(now())
+
+  part      Part @relation(fields: [partId], references: [id], onDelete: Cascade)
+  savedByUser User @relation(fields: [savedBy], references: [id])
+
+  @@index([partId])
+  @@index([orgId])
+  @@index([createdAt])
+}
+
+// =============================================================
+// LME PRICE HISTORY (cached from external feed)
+// =============================================================
+
+model LmePriceSnapshot {
+  id        String   @id @default(cuid())
+  copper    Decimal  @db.Decimal(10, 4)
+  brass     Decimal  @db.Decimal(10, 4)
+  steel     Decimal  @db.Decimal(10, 4)
+  aluminum  Decimal  @db.Decimal(10, 4)
+  source    String   @default("simulated") // "lme_api" | "simulated"
+  fetchedAt DateTime @default(now())
+
+  @@index([fetchedAt])
+}
+
+// =============================================================
+// LME PRICE OVERRIDES (per org — allow custom override)
+// =============================================================
+
+model LmePriceOverride {
+  id     String @id @default(cuid())
+  orgId  String
+  metal  String  // copper / brass / steel / aluminum
+  price  Decimal @db.Decimal(10, 4)
+  
+  setBy     String
+  expiresAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, metal])
+  @@index([orgId])
+}
+
+// =============================================================
+// AUDIT LOGS
+// =============================================================
+
+model AuditLog {
+  id     String      @id @default(cuid())
+  orgId  String?
+  userId String
+  
+  action   AuditAction
+  resource String      // "part" | "bom" | "routing" | "user" | "org"
+  resourceId String?
+  
+  // What changed
+  before Json?
+  after  Json?
+  
+  // Request metadata
+  ipAddress String?
+  userAgent String?
+  
+  createdAt DateTime @default(now())
+
+  organization Organization? @relation(fields: [orgId], references: [id])
+  user         User          @relation(fields: [userId], references: [id])
+
+  @@index([orgId])
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+  @@index([resource, resourceId])
+}
